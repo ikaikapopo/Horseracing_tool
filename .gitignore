@@ -1,0 +1,19 @@
+# 取得済みレースデータ・個人収支・生成レポート（利用規約・プライバシー保護のため除外）
+data/races/
+data/history/
+outputs/
+inbox/*
+!inbox/README.md
+
+# 再配布不可の外部キット・アーカイブ・任意アドオン（各自で公式から導入）
+antigravity-research-kit/
+*.zip
+.agents/skills/imozuru/
+.agents/skills/yomiyasu/
+
+# Python / OS 一時ファイル
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

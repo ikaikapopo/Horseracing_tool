@@ -1,0 +1,311 @@
+{
+  "schema_version": "2.0.0",
+  "document_meta": {
+    "title": "汎用AI競馬予想ツール 要件定義書（多層推論プロトコル統合版）",
+    "created_at": "2026-12-26",
+    "updated_at": "2026-12-26",
+    "status": "draft_v2",
+    "source_research": [
+      "antigravity-research-kit/reports/2026-12-26-keiba-prediction-tool-design.html",
+      "antigravity-research-kit/reports/2026-12-26-keiba-protocol-validation.html"
+    ],
+    "human_readable_counterpart": "docs/requirements.md"
+  },
+  "project": {
+    "name": "keiba-ai-predictor",
+    "display_name": "汎用AI競馬予想ツール（物理オッズ遮断・多層推論スキル＋Python構成）",
+    "summary": "レース名またはURLと予算を指定すると、AIエージェントがブラウザ操作でnetkeiba等から出馬表・過去傾向・ネット予想傾向・オッズを収集し、物理的にオッズを遮断したStage A（5視点整理→2シナリオ分岐→4軸ルーブリック採点・確率推定）と、オッズ開示後のStage B（Pythonによる確率正規化・市場確率ブレンド・EV判定・合成オッズ傾斜配分・見送り判定）を経て、直前チェックリスト付きの自己完結型HTML予想レポートを出力する個人利用向け汎用ツール。",
+    "target_user": "個人利用者（私的利用の範囲で競馬予想・振り返りを行うユーザー）",
+    "default_budget_yen": 3000,
+    "execution_environment": {
+      "os": "Windows",
+      "runtime": "Python 3.10+（標準ライブラリ中心、外部依存を最小限に抑える）",
+      "agent_platform": "Antigravity（browserサブエージェント＋専用スキル＋Pythonスクリプト）"
+    }
+  },
+  "goals": [
+    {
+      "id": "G-01",
+      "description": "レース名（例：2026年 有馬記念）またはURLと予算を指定するだけで、再現性の高い多層推論フローで予想レポートを作成できること。"
+    },
+    {
+      "id": "G-02",
+      "description": "フェーズ1〜3の能力評価からオッズ・人気情報を物理的に分離（別ファイル・別ステップ実行）し、LLMのアンカリングバイアスを構造的に遮断すること。"
+    },
+    {
+      "id": "G-03",
+      "description": "単一の固定予想ではなく、最大の不確定要素で2つのシナリオに分岐し、生起確率・適性反転馬・当日切替トリガーを明示できること。"
+    },
+    {
+      "id": "G-04",
+      "description": "LLMの過信・計算ミスを防ぐため、確率正規化・市場確率とのブレンド・期待値（EV）計算・合成オッズ・100円単位の資金配分・見送り判定をPythonで確定計算すること。"
+    },
+    {
+      "id": "G-05",
+      "description": "的中率だけでなく、控除率（JRA払戻率70.0%〜80.0%）を踏まえた期待値判断と回収率の振り返りを継続できること。"
+    }
+  ],
+  "non_goals": [
+    "高速・大量の自動スクレイピング（全レース一括収集や高頻度ポーリング）",
+    "取得データ・予想結果の不特定多数への公開・販売・SNS自動転載（私的利用の範囲外）",
+    "自動馬券購入（IPAT自動投票など金銭取引の自動執行）",
+    "Phase 1でのLightGBM等の機械学習モデルの学習・推論（将来拡張余地のみデータ層で確保）",
+    "CAPTCHAやログイン壁の自動回避・突破",
+    "単一プロンプト内にオッズを含めたまま『参照禁止』と指示するだけの擬似的な遮断"
+  ],
+  "constraints_and_compliance": {
+    "legal_and_tos": [
+      {
+        "id": "C-01",
+        "source": "netkeiba.com 利用規約第14条・FAQ",
+        "rule": "個人（私的利用）の範囲に厳格に限定し、取得した出馬表・調教タイム・予想内容・厩舎コメント等の外部公開・再配布を行わない。",
+        "mitigation": "ローカル完結のファイル出力のみとし、外部配信機能を実装しない。"
+      },
+      {
+        "id": "C-02",
+        "source": "netkeiba.com スクレイピング対策FAQ",
+        "rule": "高頻度・大量リクエストによる通信制限（IPブロック等）を避ける。",
+        "mitigation": "1レース単位でのオンデマンド取得に限定し、エージェントのブラウザ操作で人間と同等の閲覧ペース（目安3〜5ページ以内）を守る。"
+      },
+      {
+        "id": "C-03",
+        "source": "認証・アクセス制限の安全原則",
+        "rule": "ログイン画面・CAPTCHA・アクセスブロックが表示された場合、自動で回避・突破しない。",
+        "mitigation": "ログインが必要な場合はユーザーへ手動ログインを依頼して再開し、取得不可の場合は手動テキスト貼り付けまたは inbox/ 配置のフォールバック手順へ切り替える。"
+      }
+    ],
+    "llm_quality_and_bias_guardrails": [
+      {
+        "id": "Q-01",
+        "basis": "Lou & Sun (2024/2026) arXiv:2412.06593",
+        "rule": "物理的オッズ遮断：フェーズ1〜3のLLM入力にはオッズ・人気・市場支持率を一切含めない（Pythonが事前生成する race_input_blind.json のみを渡す）。"
+      },
+      {
+        "id": "Q-02",
+        "basis": "Zheng et al. (EMNLP 2024 Findings) arXiv:2311.10054",
+        "rule": "役割演技ではなく評価ルーブリック：単一LLM内でのキャラ付けペルソナ合議は避け、4つの明示的な評価基準（基礎能力・展開適性・リスク減点・過小評価要因）で採点する。"
+      },
+      {
+        "id": "Q-03",
+        "basis": "Xiong et al. (ICLR 2024) arXiv:2306.13063 & Bill Benter Model",
+        "rule": "確率の正規化と市場ブレンド：LLMが出力した推定勝率・3着内率はPythonで全頭合計100%（3着内率300%）へ正規化し、市場オッズ逆算確率と重み付け統合（デフォルト：独自35%＋市場65%）して過信を抑える。"
+      },
+      {
+        "id": "Q-04",
+        "basis": "Deza et al. (2015/2017) arXiv:1503.06535 & JRA払戻率公式",
+        "rule": "算術配分のPython委譲と見送り基準：EV計算・合成オッズ・トリガミ判定・100円単位の資金配分はPythonが計算し、期待値1.0超の買い目がない場合や合成オッズ下限割れ時は『見送り（投資額0円）』を許容する。"
+      },
+      {
+        "id": "Q-05",
+        "basis": "事実と解釈の分離原則",
+        "rule": "入力JSONにない戦績・タイム・調教・馬体重は推測せず必ず『未確認』と明記し、事実（枠順・時計等）と解釈（有利不利・ペース想定）を分けて記載する。"
+      }
+    ]
+  },
+  "protocol_architecture": {
+    "pattern": "Physical 2-Stage Context Isolation (Blind LLM Evaluation -> Python EV/Allocation -> Final Report)",
+    "stages": [
+      {
+        "stage": "Stage 0（入力取得・オッズ分離準備）",
+        "actor": "Browser Subagent + Python (prepare_inputs.py)",
+        "phases_covered": ["フェーズ0（絶対制約・データ分離）"],
+        "input": "レース名またはURL、予算（デフォルト3,000円）、実行タイミング",
+        "output": [
+          "race_input_full.json（オッズ・人気・ネット予想傾向を含む全データ）",
+          "race_input_blind.json（オッズ・人気・市場支持率を物理除去した能力評価専用データ）"
+        ]
+      },
+      {
+        "stage": "Stage A（オッズ遮断の多層推論）",
+        "actor": "Agent LLM（race_input_blind.json のみ参照）",
+        "phases_covered": [
+          "フェーズ1（5視点の基礎データ整理：コース枠馬場・展開ペース・近走レベル・コンディション人的・条件付き血統）",
+          "フェーズ2（2パターン・シナリオ分岐＋生起確率＋適性反転馬の仕分け）",
+          "フェーズ3（4評価軸ルーブリック採点＋シナリオ別推定序列・推定勝率・推定3着内率）"
+        ],
+        "input": "race_input_blind.json",
+        "output": "blind_evaluation.json"
+      },
+      {
+        "stage": "Stage B（オッズ開示・確率校正・EV判定・資金配分）",
+        "actor": "Python Script (calculate_ev_and_bets.py)",
+        "phases_covered": ["フェーズ4（期待値判定・過剰人気調整・券種点数・合成オッズ傾斜配分・保険制限・見送り判定）"],
+        "input": "blind_evaluation.json + race_input_full.json（ここで初めてオッズを開示）",
+        "output": "ev_and_allocation.json（正規化・ブレンド済みの最終確率、各馬EV、シナリオ別買い目案、100円単位配分、合成オッズ、トリガミ判定、見送りフラグ）"
+      },
+      {
+        "stage": "Stage C（最終統合・直前チェックリスト・HTML出力）",
+        "actor": "Agent LLM + Python Script (render_report.py)",
+        "phases_covered": ["フェーズ5（構造化出力・直前確認トリガー・共倒れ失敗パターンの明示）"],
+        "input": "race_input_full.json + blind_evaluation.json + ev_and_allocation.json",
+        "output": [
+          "prediction.json（最終確定レポートデータ）",
+          "outputs/YYYY-MM-DD-<slug>-prediction.html（自己完結型HTML予想レポート）"
+        ]
+      },
+      {
+        "stage": "Stage D（レース後の結果登録・振り返り：任意）",
+        "actor": "User / Browser Subagent -> Python Script (record_result.py)",
+        "phases_covered": ["運用振り返り"],
+        "input": "確定着順・払戻金・実際に採用したシナリオ",
+        "output": "data/history/results.json（印別・シナリオ別の的中率・回収率・予測確率の校正誤差ログ）"
+      }
+    ]
+  },
+  "functional_requirements": [
+    {
+      "id": "FR-01",
+      "category": "入力・取得",
+      "priority": "MUST",
+      "title": "レース指定によるnetkeiba等からのブラウザ情報取得",
+      "description": "レース名またはURLを指定すると、エージェントがブラウザ操作で出馬表（枠番・馬番・馬名・性齢・斤量・騎手・厩舎・近走成績・調教概要）、現時点オッズ、過去10年傾向、ネット上の予想傾向を取得し、race_input_full.jsonに保存できること。"
+    },
+    {
+      "id": "FR-02",
+      "category": "入力・取得",
+      "priority": "MUST",
+      "title": "取得不可時の手動フォールバック",
+      "description": "ログイン壁・アクセス制限・ページ構造変更でブラウザ取得できない場合、チャット貼り付けまたは inbox/ フォルダのファイル読み込みから同じパイプラインを実行できること。"
+    },
+    {
+      "id": "FR-03",
+      "category": "オッズ分離・検証",
+      "priority": "MUST",
+      "title": "Pythonによるスキーマ検証と物理的オッズ遮断ファイル生成",
+      "description": "race_input_full.jsonの必須項目・型・重複馬番・欠損項目を検証し、オッズ・人気・市場支持率を完全に除去した race_input_blind.json を自動生成できること。"
+    },
+    {
+      "id": "FR-04",
+      "category": "多層推論（Stage A）",
+      "priority": "MUST",
+      "title": "5視点整理・2シナリオ分岐・4軸ルーブリック採点による能力評価",
+      "description": "オッズ抜きの race_input_blind.json のみを根拠に、5視点の事実整理、最大の不確定要素による2シナリオ分岐（生起確率・適性反転馬含む）、および4評価軸（基礎能力・展開適性・リスク減点・過小評価要因）での採点と推定勝率・3着内率を blind_evaluation.json へ出力できること。"
+    },
+    {
+      "id": "FR-05",
+      "category": "確率校正・資金配分（Stage B）",
+      "priority": "MUST",
+      "title": "Pythonによる確率正規化・市場ブレンド・EV計算・傾斜配分",
+      "description": "LLM推定確率を全頭合計100%へ正規化し、控除率補正済みの市場逆算勝率とブレンド（重み設定可）したうえで、EV判定・合成オッズ計算・トリガミ回避・予算（デフォルト3,000円）の100円単位傾斜配分・保険上限チェック・見送り（0円）判定を確定計算できること。"
+    },
+    {
+      "id": "FR-06",
+      "category": "出力（Stage C）",
+      "priority": "MUST",
+      "title": "フェーズ5準拠の自己完結型HTML予想レポート生成",
+      "description": "前提条件と未確認事項、シナリオA/B別の上位候補マトリクス、買い目と資金配分テーブル、発走30〜60分前の直前確認トリガー、共倒れ失敗パターンを1ファイルの自己完結型HTMLとして出力できること。"
+    },
+    {
+      "id": "FR-07",
+      "category": "運用・更新",
+      "priority": "SHOULD",
+      "title": "3段階タイミング対応（事前・前日・直前更新）",
+      "description": "木曜枠順確定後（事前）、前日夜（仮予想）、発走30〜60分前（馬体重・馬場・最新オッズ反映・シナリオ確定）の差分更新に対応し、過去版と履歴比較できること。"
+    },
+    {
+      "id": "FR-08",
+      "category": "振り返り",
+      "priority": "SHOULD",
+      "title": "結果記録・回収率集計・確率校正ログ",
+      "description": "レース確定後に着順・払戻金を登録すると、印別・シナリオ別の的中率と回収率に加え、推定確率と実結果のズレ（Brierスコア等）を記録し、市場ブレンド比率のチューニングに活かせること。"
+    },
+    {
+      "id": "FR-09",
+      "category": "拡張性",
+      "priority": "COULD",
+      "title": "データソース差し替えインターフェース",
+      "description": "将来JRA-VAN Data Lab.（SQLite等）やCSVを導入した場合も、race_input_full.json形式へ変換するだけでStage 0以降をそのまま流用できること。"
+    }
+  ],
+  "betting_and_calibration_parameters": {
+    "default_budget_yen": 3000,
+    "bet_unit_yen": 100,
+    "probability_blend_default": {
+      "llm_weight": 0.35,
+      "market_weight": 0.65,
+      "note": "Xiong et al. (2024)の過信知見とBill Benterの統合モデルに基づき、初期値は市場重み高めから開始し、結果ログ蓄積後に調整する。"
+    },
+    "ev_threshold_min": 1.0,
+    "min_synthetic_odds": 3.0,
+    "max_insurance_budget_ratio": 0.2,
+    "recommended_trio_points_range": [6, 8],
+    "skip_race_conditions": [
+      "すべての買い目候補で期待値（EV）が1.0未満の場合",
+      "配分後の合成オッズが min_synthetic_odds を下回りトリガミまたは低妙味となる場合",
+      "発走直前に馬場状態・取消等で前提シナリオが崩壊し再評価が間に合わない場合"
+    ]
+  },
+  "non_functional_requirements": [
+    {
+      "id": "NFR-01",
+      "category": "保守性・初学者配慮",
+      "requirement": "Pythonスクリプトは標準ライブラリ中心でシンプルに構成し、すべての関数に日本語コメントと型ヒントを付与する。"
+    },
+    {
+      "id": "NFR-02",
+      "category": "再現性・監査性",
+      "requirement": "race_input_full.json / race_input_blind.json / blind_evaluation.json / ev_and_allocation.json / prediction.json の全中間ファイルをレース別フォルダに保存し、オッズ遮断と計算根拠を事後検証可能にする。"
+    },
+    {
+      "id": "NFR-03",
+      "category": "文字コード統一",
+      "requirement": "すべてのJSON・HTML・Markdown・PythonファイルはUTF-8（BOMなし）で統一する。"
+    },
+    {
+      "id": "NFR-04",
+      "category": "規約・安全性",
+      "requirement": "1レースあたりのブラウザ遷移回数を最小限（目安3〜5ページ以内）に抑える。"
+    }
+  ],
+  "directory_structure": {
+    "root": "c:/work/Horseracing_tool",
+    "layout": [
+      "docs/requirements.json             # AI向け要件定義書（v2.0・本ファイル）",
+      "docs/requirements.md               # 人間向け要件定義書（Markdown・v2.0）",
+      ".agents/skills/keiba-predictor/    # Antigravity用 競馬予想スキル（物理2段階プロトコル対応）",
+      "scripts/prepare_inputs.py          # 入力検証・race_input_blind.json（オッズ物理除去）生成",
+      "scripts/calculate_ev_and_bets.py   # 確率正規化・市場ブレンド・EV計算・合成オッズ・100円単位配分・見送り判定",
+      "scripts/render_report.py           # フェーズ5準拠の自己完結型HTML予想レポート生成",
+      "scripts/record_result.py           # 結果登録・回収率・確率校正ログ集計（Phase 2）",
+      "templates/prediction-report.html   # 予想レポート用HTMLテンプレート",
+      "inbox/                             # ブラウザ取得不可時の手動データ投入フォルダ",
+      "data/races/YYYY-MM-DD-<slug>/      # レース別の全中間JSON・確定JSON",
+      "data/history/results.json          # 的中率・回収率・校正誤差の振り返り履歴",
+      "outputs/                           # 生成された自己完結型HTML予想レポート一覧"
+    ]
+  },
+  "implementation_phases": [
+    {
+      "phase": "Phase 1（MVP：物理2段階プロトコルの完走）",
+      "scope": [
+        "prepare_inputs.py の実装（スキーマ検証＋race_input_blind.json生成）",
+        "calculate_ev_and_bets.py の実装（確率正規化・市場ブレンド・EV計算・合成オッズ・100円単位配分・見送り判定）",
+        "render_report.py とフェーズ5準拠HTMLテンプレートの実装",
+        ".agents/skills/keiba-predictor/SKILL.md の作成（物理2段階フロー＋5視点＋2シナリオ＋4軸ルーブリック＋フォールバック）",
+        "2026年 第71回有馬記念データを用いたエンドツーエンド動作確認"
+      ]
+    },
+    {
+      "phase": "Phase 2（運用強化：3段階更新と振り返り・校正）",
+      "scope": [
+        "事前・前日・直前（30〜60分前）の差分更新とシナリオ確定機能",
+        "record_result.py による結果登録・印別/シナリオ別回収率・確率校正誤差（Brierスコア）集計",
+        "outputs/index.html（予想レポート一覧ポータル）の自動更新"
+      ]
+    },
+    {
+      "phase": "Phase 3（将来拡張：必要時のみ）",
+      "scope": [
+        "JRA-VAN Data Lab.（JVLinkToSQLite等）からの race_input_full.json 変換アダプタ",
+        "過去ログ蓄積後の市場ブレンド比率自動最適化・統計モデル補助連携"
+      ]
+    }
+  ],
+  "acceptance_criteria": [
+    "Stage A（LLM推論）へ渡される race_input_blind.json にオッズ・人気・市場支持率が一切含まれていないことを自動テストで確認できること。",
+    "Stage B（Python）で全頭勝率の合計が100%に正規化され、配分金額の合計が指定予算（または見送り時0円）と1円単位で一致し、トリガミ有無と合成オッズが正確に算出されること。",
+    "レース名またはURLを指定して、Stage 0 -> Stage A -> Stage B -> Stage C（HTMLレポート）まで一連の処理がエラーなく完走すること。",
+    "ブラウザ取得がブロックまたはログイン要求された場合、自動突破を試みず安全に手動フォールバックへ移行できること。",
+    "生成されたHTML予想レポートが、ローカルのダブルクリック（file://）で文字化け・レイアウト崩れなく閲覧できること。"
+  ]
+}
