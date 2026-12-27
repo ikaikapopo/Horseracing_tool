@@ -77,17 +77,21 @@ python scripts/calculate_ev_and_bets.py data/races/YYYY-MM-DD-<slug> --budget 30
 - 独自勝率のソフトマックス正規化（全頭合計 100%）、市場勝率逆算、Bill Benter 型ブレンド（デフォルト：独自 35%＋市場 65%）、単勝 EV、合成オッズ、トリガミ判定、100 円単位の傾斜配分、および見送り（0 円）判定が `ev_and_allocation.json` に出力される。
 - 具体的な 3 連複フォーメーション等の買い目オッズが揃っている場合は、`blind_evaluation.json` の `bet_candidates_by_scenario` にオッズ付きで記載して再実行すると、シナリオ別に 100 円単位配分が確定する。
 
-### Stage C：日本語推敲（jp-editor / yomiyasu）＆ポータル登録付き HTML 生成（html-publisher 連携）
-- Stage B の計算結果を確認したあと、`blind_evaluation.json` に **`narrative_analysis`**（`race_overview`, `top_horses`, `market_gap`, `final_decision`）を **敬体（「です・ます」調）で統一した自然な読み物** として書き下ろす（データ用の体言止めメモや内部変数名 `scenario_A` をそのまま混ぜないこと）。
-- `jp-editor` の 7 点セルフチェックおよび `yomiyasu` 基準で記述を整えたうえで、以下のコマンドを実行する：
+### Stage C：日本語推敲（yomiyasu 必須ルール）＆ HTML 生成
+- Stage B の計算結果を確認したあと、`blind_evaluation.json` に **`narrative_analysis`**（`race_overview`, `top_horses`, `market_gap`, `final_decision`）を **敬体（「です・ます」調）で統一した自然な読み物** として書き下ろす（データ用の体言止めメモや内部変数名 `scenario_A` を混ぜないこと）。
+- **`yomiyasu` 導入時の必須ルール（AIっぽい硬さの排除）**：
+  - `.agents/skills/yomiyasu/` または `antigravity-research-kit/.agents/skills/yomiyasu/` が存在する場合、**必ず `yomiyasu` スキル（`SKILL.md` の手順および `yomiyasu_lint.py --doc-type article --reader general`）を使ってレポート全文を推敲・検査してから HTML を出力すること。**
+  - プロジェクト直下の `.yomiyasu-words/flag.txt`（競馬ツール専用の禁止語・言い換え辞書）で検出された硬い表現はすべて日常語へ直すこと。
+  - **文章作成時の 3 原則**：① 一般の競馬ファンが読んで一発で分かる日常語を使う（`--reader general`）、② **1文1情報・括弧は1文に1つまで**（情報を詰め込まず2文に分ける）、③ `yomiyasu_lint.py` が `error 0 / warn 0` でも、最後に必ず人間目線で1回読み直して不自然な硬さを整えること。
+- 以下のコマンドを実行する：
   ```powershell
   python scripts/render_report.py data/races/YYYY-MM-DD-<slug> --publish-portal
   ```
 - このコマンドにより以下がすべて自動実行される：
-  1. プロジェクト内の **`yomiyasu`（`yomiyasu_lint.py`）** による日本語機械チェックと監査パネルへの結果刻印
+  1. 環境に **`yomiyasu`（`yomiyasu_lint.py`）** が存在する場合、レポート全文の日本語機械チェックを自動実行し、監査パネルへ結果を刻印（`error` 発生時は自動警告）
   2. **調査エビデンス（自動監査パネル）**・全頭調査完了チェック表・オッズ物理遮断 SHA-256 証拠の埋め込み
-  3. **`html-publisher` 準拠** の自己完結型 HTML 出力（`outputs/` および `antigravity-research-kit/reports/`）と **`reports/manifest.js` への自動登録**
-- ユーザーへレポートのリンク・ポータル（`antigravity-research-kit/index.html`）からの閲覧案内・要約を報告する。
+  3. 自己完結型 HTML 出力（`outputs/` および `--publish-portal` 指定時はポータルへ自動登録）
+- ユーザーへレポートのリンク・要約を報告する。
 
 ### Stage D：レース後の答え合わせ・成績ダッシュボード更新（Phase 2）
 レース確定後、1 着馬番と払戻金を登録して「市場オッズ単独 vs 独自のみ vs ブレンド版」の Log-loss・Brier スコア・回収率を記録し、成績ダッシュボードを更新する：

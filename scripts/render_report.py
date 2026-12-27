@@ -102,7 +102,7 @@ def run_yomiyasu_lint(prose_markdown: str) -> dict[str, Any]:
 
     try:
         proc = subprocess.run(
-            [sys.executable, str(lint_script), "--doc-type", "article", "--json", "-"],
+            [sys.executable, str(lint_script), "--doc-type", "article", "--reader", "general", "--json", "-"],
             input=prose_markdown,
             capture_output=True,
             text=True,
@@ -122,7 +122,7 @@ def run_yomiyasu_lint(prose_markdown: str) -> dict[str, Any]:
                 "error": err,
                 "warn": warn,
                 "info": info,
-                "summary": f"yomiyasu実行済（error {err} / warn {warn} / info {info}）",
+                "summary": f"全文yomiyasu実行済（error {err} / warn {warn} / info {info}）",
             }
         return {"executed": False, "summary": f"yomiyasu実行エラー(code={proc.returncode})", "issue_count": None}
     except Exception as exc:
@@ -304,9 +304,9 @@ def build_hero_html(
         <span>ブレンド：独自 {int(params.get('llm_weight_alpha', 0.35)*100)}% ／ 市場 {int(params.get('market_weight', 0.65)*100)}%</span>
       </div>
       <div class="research-question">
-        <strong>レース構造の自動判定：{esc(axis_label)}（推奨：{esc(axis_sub)}）</strong>
+        <strong>レースの傾向：{esc(axis_label)}</strong>
         <div>{esc(axis_desc)}</div>
-        <div class="axis-inline">70%ライン通過馬：{esc(axis_text)}</div>
+        <div class="axis-inline">軸候補の馬：{esc(axis_text)}</div>
       </div>
       <div class="mark-grid">{''.join(mark_cards)}</div>
       <div class="value-line"><strong>単勝妙味ピックアップ（EV 1.0超）：</strong>{esc(value_line)}</div>
@@ -372,6 +372,183 @@ def build_budget_advice_html(budget_rec: dict[str, Any]) -> str:
         f"<ul>{reason_html}</ul>"
         f"</div>"
     )
+
+
+def build_v3_strategy_section_html(v3_strategy: dict[str, Any], bet_plans: dict[str, Any]) -> str:
+    """
+    Section 01（v3.0）：全7券種＋堅実併用（計8パターン）を横断比較し、
+    「モード①：徹底・的中重視（最低1.5倍以上）」と「モード②：的中×2倍回収バランス（最低2.0倍以上）」
+    の2つの最適解をタブ切替で表示し、下に全8パターン比較表を並べる HTML を生成する。
+    """
+    if not v3_strategy or not v3_strategy.get("all_strategies"):
+        return build_course_bets_section_html(bet_plans)
+
+    recs = v3_strategy.get("recommendations", {})
+    all_strats = v3_strategy.get("all_strategies", [])
+    budget_yen = int(v3_strategy.get("budget_yen", 3000))
+
+    mode_order = ["hit_rate_max", "hit_x_double"]
+    tab_buttons: list[str] = []
+    tab_panels: list[str] = []
+
+    rec1_key = (recs.get("hit_rate_max", {}).get("selected_strategy") or {}).get("strategy_key")
+    rec2_key = (recs.get("hit_x_double", {}).get("selected_strategy") or {}).get("strategy_key")
+    same_top = (rec1_key is not None) and (rec1_key == rec2_key)
+    runner_up = next((s for s in all_strats if s.get("strategy_key") != rec1_key), None)
+
+    for idx, m_key in enumerate(mode_order):
+        rec = recs.get(m_key)
+        if not rec:
+            continue
+        active_cls = "active" if idx == 0 else ""
+        label = str(rec.get("mode_label", m_key))
+        tab_buttons.append(
+            f"<button type='button' class='tab-btn {active_cls}' data-profile='{esc(m_key)}'>{esc(label)}</button>"
+        )
+
+        if rec.get("decision") == "SKIP" or not rec.get("selected_strategy"):
+            panel_html = (
+                f"<div class='callout callout-warn'>"
+                f"<div class='callout-title'>{esc(label)}：見送り（ケン・0円）</div>"
+                f"<p>{esc(rec.get('skip_reason', ''))}</p>"
+                f"</div>"
+            )
+        else:
+            st = rec["selected_strategy"]
+            ev_val = float(st.get("portfolio_ev", 0.0))
+            ev_cls = "tag-good" if ev_val >= 1.0 else "tag-warn"
+            callout_cls = "callout-info" if m_key == "hit_rate_max" else "callout-mode2"
+            same_note = ""
+            if same_top and m_key == "hit_x_double" and runner_up:
+                same_note = (
+                    f"<p style='margin-top:6px;font-size:0.84rem;'>モード①と同じ買い方が1位になりました"
+                    f"（当たれば {st.get('min_return_mult', 0):.2f}倍 返るため、2倍以上の条件も満たしています）。"
+                    f"別の券種で買うなら、次点は <strong>{esc(runner_up.get('strategy_label'))}</strong>"
+                    f"（プラスになる確率 {runner_up.get('profit_prob', 0)*100:.1f}% ／ 最低 {runner_up.get('min_return_mult', 0):.2f}倍）です。</p>"
+                )
+            guide_html = build_formation_guide_html(st.get("formation_guide", []))
+            cards: list[str] = []
+            for alloc in st.get("allocations", []):
+                prob_val = alloc.get("estimated_prob")
+                prob_str = f"確率 {prob_val*100:.1f}%" if isinstance(prob_val, (int, float)) else ""
+                a_ev = alloc.get("estimated_ev")
+                ev_str = f"EV {a_ev:.2f}" if isinstance(a_ev, (int, float)) else ""
+                cards.append(
+                    f"<div class='ticket-card'>"
+                    f"<div class='ticket-head'>"
+                    f"<span class='ticket-type'>{esc(alloc.get('ticket_type'))}</span>"
+                    f"<span class='inline-tag tag-muted'>{esc(alloc.get('tier_label', '本線'))}</span>"
+                    f"</div>"
+                    f"<div class='ticket-main'>"
+                    f"<span class='ticket-sel'>{esc(alloc.get('selection'))}</span>"
+                    f"<strong class='ticket-stake'>{alloc.get('stake_yen', 0):,}円</strong>"
+                    f"</div>"
+                    f"<div class='ticket-meta'>"
+                    f"<div>比率 {alloc.get('ratio_pct', 0):.1f}% ／ {alloc.get('odds', 0):.1f}倍 ／ {esc(prob_str)} ／ {esc(ev_str)}</div>"
+                    f"<div class='ticket-payout'>払戻目安：<strong>{alloc.get('expected_payout_yen', 0):,}円</strong></div>"
+                    f"</div>"
+                    f"</div>"
+                )
+
+            panel_html = (
+                f"<div class='callout {callout_cls}'>"
+                f"<div class='callout-title'>[{esc(label)}] おすすめ買い方：{esc(st.get('strategy_label'))} "
+                f"<span class='inline-tag {ev_cls}'>{esc(st.get('ev_badge', ''))}</span></div>"
+                f"<p>{esc(rec.get('reason_text', ''))}</p>"
+                f"{same_note}"
+                f"</div>"
+                f"<div class='plan-summary-bar'>"
+                f"<span>予算合計 <strong>{st.get('total_allocated_yen', budget_yen):,}円</strong>（{st.get('point_count', 0)}点）</span>"
+                f"<span>当たりやすさ <strong>{st.get('hit_prob', 0)*100:.1f}%</strong></span>"
+                f"<span>プラスになる確率 <strong>{st.get('profit_prob', 0)*100:.1f}%</strong></span>"
+                f"<span>当たったときの最低倍率 <strong>{st.get('min_return_mult', 0):.2f}倍</strong></span>"
+                f"<span>期待回収率 <strong>{ev_val*100:.1f}%</strong></span>"
+                f"</div>"
+                f"{guide_html}"
+                f"<div class='sub-block'>"
+                f"<div class='sub-title'>具体的な買い目と金額配分（{len(cards)}点）</div>"
+                f"<div class='ticket-grid'>{''.join(cards)}</div>"
+                f"</div>"
+            )
+
+        tab_panels.append(
+            f"<div class='tab-panel {active_cls}' data-profile-panel='{esc(m_key)}'>{panel_html}</div>"
+        )
+
+    # 全8パターン比較表（買い目・配分も同一テーブル内へ統合して視線移動をなくす）
+    comp_rows: list[str] = []
+    for st in all_strats:
+        sk = st.get("strategy_key")
+        badges = []
+        if sk == rec1_key:
+            badges.append("<span class='inline-tag tag-good'>モード①推奨</span>")
+        if sk == rec2_key:
+            badges.append("<span class='inline-tag tag-accent'>モード②推奨</span>")
+        ev_v = float(st.get("portfolio_ev", 0.0))
+        ev_tag_cls = "tag-good" if ev_v >= 1.0 else ("tag-warn" if ev_v >= 0.90 else "tag-muted")
+
+        hit_pct = st.get("hit_prob", 0.0) * 100.0
+        prof_pct = st.get("profit_prob", 0.0) * 100.0
+        prob_cell = (
+            f"<strong>{hit_pct:.1f}%</strong>"
+            if abs(hit_pct - prof_pct) < 0.05
+            else f"<strong>{hit_pct:.1f}%</strong><div class='muted-note'>プラス {prof_pct:.1f}%</div>"
+        )
+
+        allocs = st.get("allocations", [])
+        chips_html = "".join(
+            f"<span class='bet-mini-chip'><strong>{esc(a.get('selection'))}</strong> {a.get('stake_yen', 0):,}円</span>"
+            for a in allocs
+        )
+        if len(allocs) <= 4:
+            bets_cell = f"<div class='bet-mini-wrap'>{chips_html}</div>"
+        else:
+            head_chips = "".join(
+                f"<span class='bet-mini-chip'><strong>{esc(a.get('selection'))}</strong> {a.get('stake_yen', 0):,}円</span>"
+                for a in allocs[:3]
+            )
+            rest_chips = "".join(
+                f"<span class='bet-mini-chip'><strong>{esc(a.get('selection'))}</strong> {a.get('stake_yen', 0):,}円</span>"
+                for a in allocs[3:]
+            )
+            bets_cell = (
+                f"<div class='bet-mini-wrap'>{head_chips}</div>"
+                f"<details class='inline-details'><summary>残り {len(allocs) - 3} 点を開く</summary>"
+                f"<div class='bet-mini-wrap' style='margin-top:4px;'>{rest_chips}</div></details>"
+            )
+
+        comp_rows.append(
+            f"<tr class='{'row-top' if badges else ''}'>"
+            f"<td><strong>{esc(st.get('strategy_label'))}</strong>"
+            f"<div class='badge-sub-row'>{' '.join(badges)}</div></td>"
+            f"<td>{prob_cell}</td>"
+            f"<td><strong>{st.get('min_return_mult', 0):.2f}倍</strong></td>"
+            f"<td><span class='inline-tag {ev_tag_cls}'>{ev_v*100:.1f}%</span></td>"
+            f"<td>{bets_cell}</td>"
+            f"</tr>"
+        )
+
+    return f"""
+    <section class="report-section" id="sec-bets-guide">
+      <div class="section-header">
+        <span class="section-num">01</span>
+        <h2>今回のおすすめ買い方（全券種比較・的中重視）</h2>
+      </div>
+      <div class="tab-bar" role="tablist">{''.join(tab_buttons)}</div>
+      {''.join(tab_panels)}
+
+      <h3>全 8 パターンの比較表（どの買い方が一番当たりやすいか）</h3>
+      <p class="muted-note">予算 {budget_yen:,}円で各券種を買った場合の比較です。複数の買い目が同時に当たるケースも考慮しています。</p>
+      <div class="table-wrap">
+        <table class="v3-comp-table">
+          <thead>
+            <tr><th>買い方</th><th>当たりやすさ</th><th>最低倍率</th><th>期待回収率</th><th>具体的な買い目と配分</th></tr>
+          </thead>
+          <tbody>{''.join(comp_rows)}</tbody>
+        </table>
+      </div>
+    </section>
+    """
 
 
 def build_course_bets_section_html(bet_plans: dict[str, Any]) -> str:
@@ -505,7 +682,7 @@ def build_thinking_narrative_html(
         step1_paragraphs = [str(p).strip() for p in custom_narrative["race_overview"] if str(p).strip()]
     else:
         step1_paragraphs = [
-            f"今回の{race_name}（{course_desc}）では、単勝オッズと人気順を物理的に遮断した状態で、全出走馬の近走内容・血統・枠順・展開をフラットに評価しました。"
+            f"今回の{race_name}（{course_desc}）では、単勝オッズや人気順をいっさい見ない状態で、全出走馬の近走内容・血統・枠順・展開をフラットに評価しました。"
         ]
         trend_bits = [
             _ensure_period(str(trends.get(k, "")))
@@ -895,7 +1072,7 @@ def build_audit_panel_html(validation: dict[str, Any], yomiyasu_result: dict[str
         <table class="audit-kv-table">
           <tbody>
             <tr><th>品質ゲート判定</th><td><span class="inline-tag {gate_cls}">{esc(gate_label)}</span>（調査充実度：<strong>{completeness}%</strong>）</td></tr>
-            <tr><th>オッズ物理遮断の証拠</th><td>{stripped_cnt}項目を物理除去 ／ SHA256: <code>{esc(blind_sha)}</code></td></tr>
+            <tr><th>オッズ非参照の確認</th><td>評価用データからオッズ関連の {stripped_cnt} 項目を除去済 ／ SHA256: <code>{esc(blind_sha)}</code></td></tr>
             <tr><th>日本語推敲（yomiyasu）</th><td><span class="inline-tag {yomi_cls}">{esc(yomi_text)}</span></td></tr>
             <tr><th>取得手段・検査日時</th><td>{esc(method)} ／ {esc(checked_at)}</td></tr>
             <tr><th>過去傾向 7 項目</th><td><div class="chip-wrap">{trend_chips}</div></td></tr>
@@ -946,10 +1123,11 @@ def render_html_report(
     axis_strategy = ev_data.get("axis_strategy", {})
     compact_strategy = ev_data.get("compact_strategy", {})
     scenario_plans = ev_data.get("scenario_plans", {})
+    v3_strategy = ev_data.get("v3_strategy", {})
 
     hero_html = build_hero_html(meta, params, horse_metrics, axis_strategy, validation)
     phase_diff_html = build_phase_diff_html(phase_diff)
-    course_bets_html = build_course_bets_section_html(bet_plans)
+    course_bets_html = build_v3_strategy_section_html(v3_strategy, bet_plans)
     story_html, story_plain = build_thinking_narrative_html(full_data, blind_eval, ev_data)
     mixed_strategies_html = build_mixed_strategies_html(compact_strategy, scenario_plans, bet_plans)
     bet_detail_html = build_bet_plan_sections(bet_plans)
@@ -973,8 +1151,20 @@ def render_html_report(
     )
     failure_html = "".join(f"<li>{esc(fp)}</li>" for fp in failure_patterns)
 
-    # 本文テキスト（思考プロセス読み物を含む）を yomiyasu_lint.py で自動チェック
-    prose_parts = [f"# {meta.get('race_name', '対象レース')} 予想レポート", story_plain]
+    # レポート全体の文章（おすすめ理由・比較説明・思考プロセス・シナリオ・確認項目）を yomiyasu_lint.py で一括チェック
+    prose_parts = [
+        f"# {meta.get('race_name', '対象レース')} 予想レポート",
+        str(axis_strategy.get("description", "")),
+        story_plain,
+    ]
+    for rec_item in v3_strategy.get("recommendations", {}).values():
+        if rec_item.get("reason_text"):
+            prose_parts.append(str(rec_item["reason_text"]))
+        if rec_item.get("skip_reason"):
+            prose_parts.append(str(rec_item["skip_reason"]))
+    for st_item in v3_strategy.get("all_strategies", []):
+        if st_item.get("note"):
+            prose_parts.append(str(st_item["note"]))
     for s in scenarios:
         prose_parts.append(f"## {s.get('name', '')}")
         prose_parts.append(str(s.get("condition", "")))
@@ -983,7 +1173,13 @@ def render_html_report(
         prose_parts.append(f"- {c}")
     for fp in failure_patterns:
         prose_parts.append(f"- {fp}")
-    yomiyasu_result = run_yomiyasu_lint("\n\n".join(prose_parts) + "\n")
+    yomiyasu_result = run_yomiyasu_lint("\n\n".join(p for p in prose_parts if p.strip()) + "\n")
+    if yomiyasu_result.get("executed") and (yomiyasu_result.get("error", 0) > 0 or yomiyasu_result.get("warn", 0) > 0):
+        print(
+            f"WARN: yomiyasu で指摘が検出されました -> {yomiyasu_result['summary']}。"
+            f"文章を見直して error 0 / warn 0 にしてください。",
+            file=sys.stderr,
+        )
     audit_panel_html = build_audit_panel_html(validation, yomiyasu_result)
 
     race_name = str(meta.get("race_name", "対象レース"))
@@ -1129,6 +1325,7 @@ def render_html_report(
     /* コールアウト・警告 */
     .callout {{ border-radius: var(--radius-md); padding: 14px 16px; margin-bottom: 16px; font-size: 0.9rem; }}
     .callout-info {{ background: var(--accent-soft); border: 1px solid var(--accent-border); color: #1E3A8A; }}
+    .callout-mode2 {{ background: var(--deep-bg); border: 1px solid var(--deep-border); color: var(--deep-ink); }}
     .callout-warn {{ background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-ink); }}
     .callout-risk {{ background: var(--risk-bg); border: 1px solid var(--risk-border); color: var(--risk-ink); }}
     .callout-title {{ font-weight: 700; margin-bottom: 4px; }}
@@ -1153,6 +1350,13 @@ def render_html_report(
     .horse-chip {{ display: inline-flex; align-items: center; gap: 5px; font-size: 0.85rem; font-weight: 600; padding: 2px 8px; border: 1px solid var(--border-hairline); border-radius: 5px; background: var(--bg-surface); }}
     .two-col-tables {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }}
     .compact-table {{ min-width: 0; font-size: 0.84rem; }}
+    .v3-comp-table {{ min-width: 620px; }}
+    .v3-comp-table td {{ vertical-align: top; }}
+    .badge-sub-row {{ display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }}
+    .bet-mini-wrap {{ display: flex; flex-wrap: wrap; gap: 5px; }}
+    .bet-mini-chip {{ display: inline-block; font-size: 0.78rem; padding: 2px 7px; border-radius: 4px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); white-space: nowrap; color: var(--ink-primary); }}
+    .inline-details {{ margin-top: 5px; font-size: 0.78rem; color: var(--accent); }}
+    .inline-details summary {{ cursor: pointer; font-weight: 600; }}
     .audit-kv-table {{ min-width: 0; }}
     .audit-kv-table th {{ width: 170px; }}
     .chip-wrap {{ display: flex; flex-wrap: wrap; gap: 6px; }}

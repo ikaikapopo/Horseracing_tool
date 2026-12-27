@@ -364,6 +364,28 @@ class TestKeibaPipeline(unittest.TestCase):
         self.assertIn("競馬予想・成績＆検証ダッシュボード", text)
         self.assertIn("テスト重賞", text)
 
+    def test_v3_all_ticket_simulation_and_exact_union(self) -> None:
+        """v3.0：全券種シミュレーション・和集合的中率(<=1.0)・2モード自動選出・HTML描画を確認する。"""
+        prep.process_race_input(self.race_dir / "race_input_full.json")
+        out_json = calc.run_stage_b(self.race_dir, budget_yen=6000)
+        ev_data = calc.load_json(out_json)
+
+        self.assertIn("v3_strategy", ev_data)
+        v3 = ev_data["v3_strategy"]
+        self.assertGreaterEqual(len(v3["all_strategies"]), 7)
+        self.assertIn("hit_rate_max", v3["recommendations"])
+        self.assertIn("hit_x_double", v3["recommendations"])
+
+        for st in v3["all_strategies"]:
+            self.assertEqual(st["total_allocated_yen"], 6000)
+            self.assertLessEqual(st["hit_prob"], 1.0)
+            self.assertLessEqual(st["profit_prob"], st["hit_prob"] + 1e-6)
+
+        html_file = render.render_html_report(self.race_dir, self.tmp_dir / "outputs")
+        html_text = html_file.read_text(encoding="utf-8")
+        self.assertIn("今回のおすすめ買い方（全券種比較・的中重視）", html_text)
+        self.assertIn("全 8 パターンの比較表（どの買い方が一番当たりやすいか）", html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

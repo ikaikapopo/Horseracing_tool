@@ -343,30 +343,30 @@ def detect_axis_strategy(
     axis_count = len(axis_horses)
     if axis_count <= 1:
         mode = "single_axis"
-        label = "一強型（1頭軸）"
-        sub_strategy = "1頭軸流し"
-        description = "1位が抜けた評価のため、1頭軸から相手・妙味ヒモへ流す構成が最適です。"
+        label = "1頭が抜けた「一強レース」"
+        sub_strategy = "1頭軸から相手へ流す買い方"
+        description = "1位の馬が抜けて強いため、1頭を軸にして相手へ流す買い方が向いています。"
     elif axis_count == 2:
         mode = "dual_axis"
-        label = "2強型（W軸）"
+        label = "上位2頭が抜けた「2強レース」"
         p2 = float(horse_metrics[1].get("final_win_prob", 0.0))
         p3 = float(horse_metrics[2].get("final_win_prob", 0.0)) if len(horse_metrics) >= 3 else 0.0
         if p3 > 0 and (p2 / p3) >= 1.3:
-            sub_strategy = "AND型（2頭軸流し）"
-            description = "上位2頭が3位以下を離しているため、2頭軸で相手へ流す構成が有効です。"
+            sub_strategy = "2頭軸から相手へ流す買い方"
+            description = "上位2頭が3位以下を離しているため、2頭を軸にして相手へ流す買い方が向いています。"
         else:
-            sub_strategy = "OR型（1列目2頭フォーメーション）"
-            description = "上位2頭が拮抗し3位も僅差のため、1列目2頭のフォーメーションで片軸抜けに備えます。"
+            sub_strategy = "上位2頭を1列目に置く買い方"
+            description = "上位2頭が接戦で3位も近いため、どちらか片方が崩れても対応できる買い方が向いています。"
     elif axis_count == 3:
         mode = "triple_axis"
-        label = "3強混戦型（3頭軸）"
-        sub_strategy = "3頭軸（ボックス＋高EV少数厳選）"
-        description = "上位3頭が1位勝率の70%以上で拮抗しています。3頭ボックスを軸に高EV買い目を厳選します。"
+        label = "上位3頭が接戦の「3強混戦」"
+        sub_strategy = "上位3頭を中心に組む買い方"
+        description = "上位3頭の力が近く接戦です。1頭に決め打ちせず、上位3頭を中心に手堅く狙うのが向いています。"
     else:
         mode = "chaotic"
-        label = "超・大混戦型（4頭以上拮抗）"
-        sub_strategy = "3連系見送り・単勝/ワイド少数買い"
-        description = "4頭以上が団子状態の超混戦です。3連系の軸流しは見送り、単勝・ワイドの妙味馬のみを狙います。"
+        label = "4頭以上が並ぶ「大混戦」"
+        sub_strategy = "3連系を避け、単勝やワイドに絞る買い方"
+        description = "上位の力が横並びの大混戦です。当てにくい3連系は避け、単勝やワイドに絞るのが安全です。"
 
     return {
         "mode": mode,
@@ -1223,6 +1223,541 @@ def allocate_bets_for_profile(
     }
 
 
+def build_trifecta_distribution(
+    prob_map: dict[int, float],
+    delta2: float = DEFAULT_DAMPENING_2ND,
+    delta3: float = DEFAULT_DAMPENING_3RD,
+) -> list[tuple[int, int, int, float]]:
+    """
+    Benter ランキングモデル（2着減衰 delta2, 3着減衰 delta3）を用いて、
+    全出走馬の 1-2-3 着順列 (h1, h2, h3, prob) の厳密な確率分布を生成する。
+    """
+    eps = 1e-9
+    nums = list(prob_map.keys())
+    if len(nums) < 3:
+        return []
+
+    pow2 = {n: max(prob_map[n], eps) ** delta2 for n in nums}
+    pow3 = {n: max(prob_map[n], eps) ** delta3 for n in nums}
+    sum_pow2 = sum(pow2.values())
+    sum_pow3 = sum(pow3.values())
+
+    dist: list[tuple[int, int, int, float]] = []
+    for h1 in nums:
+        p1 = prob_map[h1]
+        if p1 <= 0:
+            continue
+        denom2 = max(sum_pow2 - pow2[h1], eps)
+        for h2 in nums:
+            if h2 == h1:
+                continue
+            p12 = p1 * (pow2[h2] / denom2)
+            denom3 = max(sum_pow3 - pow3[h1] - pow3[h2], eps)
+            for h3 in nums:
+                if h3 == h1 or h3 == h2:
+                    continue
+                dist.append((h1, h2, h3, p12 * (pow3[h3] / denom3)))
+    return dist
+
+
+def summarize_outcome_probs(
+    trifecta_dist: list[tuple[int, int, int, float]],
+) -> tuple[dict[int, float], dict[tuple[int, int], float], dict[tuple[int, int], float]]:
+    """
+    1-2-3 着の厳密な順列分布から、各馬の3着内率（複勝率）・ワイド確率・馬連確率を一括集計する。
+    """
+    place_prob: dict[int, float] = {}
+    wide_prob: dict[tuple[int, int], float] = {}
+    umaren_prob: dict[tuple[int, int], float] = {}
+
+    for h1, h2, h3, p in trifecta_dist:
+        place_prob[h1] = place_prob.get(h1, 0.0) + p
+        place_prob[h2] = place_prob.get(h2, 0.0) + p
+        place_prob[h3] = place_prob.get(h3, 0.0) + p
+
+        pair12 = (min(h1, h2), max(h1, h2))
+        umaren_prob[pair12] = umaren_prob.get(pair12, 0.0) + p
+
+        for a, b in ((h1, h2), (h1, h3), (h2, h3)):
+            key = (min(a, b), max(a, b))
+            wide_prob[key] = wide_prob.get(key, 0.0) + p
+
+    return place_prob, wide_prob, umaren_prob
+
+
+def attach_partner_scores(
+    horse_metrics: list[dict[str, Any]],
+    blind_eval: dict[str, Any],
+    scenario_weights: dict[str, float],
+    model_place_probs: dict[int, float],
+) -> None:
+    """
+    2・3着の相手選抜用スコア（partner_score）を各馬へ付与する。
+    複勝市場率（50%）＋ モデル3着内率（30%）＋ AI基礎能力正規化値（20%）を統合し、
+    単勝超穴への偏りを防いで実力中穴を拾えるようにする。
+    """
+    w_sum = sum(scenario_weights.values()) or 1.0
+    base_ability_map: dict[int, float] = {}
+    for sc in blind_eval.get("scenarios", []):
+        w = float(scenario_weights.get(str(sc.get("id", "")), 0.5)) / w_sum
+        for ev in sc.get("horse_evaluations", []):
+            num = int(ev["number"])
+            ba = float(ev.get("scores", {}).get("base_ability", 20.0))
+            base_ability_map[num] = base_ability_map.get(num, 0.0) + w * ba
+
+    max_ba = max(base_ability_map.values(), default=40.0) or 40.0
+    for hm in horse_metrics:
+        num = int(hm["number"])
+        p_model_place = float(model_place_probs.get(num, 0.0))
+        ba_norm = min(1.0, max(0.0, base_ability_map.get(num, 20.0) / max_ba))
+        p_mkt_place = hm.get("market_place_prob")
+        if isinstance(p_mkt_place, (int, float)) and p_mkt_place > 0:
+            score = 0.50 * float(p_mkt_place) + 0.30 * p_model_place + 0.20 * ba_norm
+        else:
+            score = 0.65 * p_model_place + 0.35 * ba_norm
+        hm["model_place_prob"] = round(p_model_place, 5)
+        hm["partner_score"] = round(score, 5)
+
+
+def allocate_equal_return_stakes(
+    items: list[dict[str, Any]],
+    budget_yen: int,
+) -> list[dict[str, Any]]:
+    """
+    どの買い目が当たっても近い払戻水準になるよう、オッズ逆数傾斜で 100 円単位配分を行う。
+    合計金額が budget_yen と厳密一致することを保証する。
+    """
+    if not items or budget_yen < len(items) * 100:
+        return []
+
+    inv_sum = sum(1.0 / max(float(it["odds"]), 1.01) for it in items)
+    stakes = [
+        max(100, int(round((budget_yen * ((1.0 / max(float(it["odds"]), 1.01)) / inv_sum)) / 100.0)) * 100)
+        for it in items
+    ]
+    # 端数調整（的中率が高い買い目を優先して加減算）
+    while sum(stakes) < budget_yen:
+        best_i = max(range(len(items)), key=lambda i: float(items[i].get("estimated_prob", 0.0)))
+        stakes[best_i] += 100
+    while sum(stakes) > budget_yen:
+        reducible = [i for i in range(len(items)) if stakes[i] > 100]
+        if not reducible:
+            break
+        worst_i = min(reducible, key=lambda i: float(items[i].get("estimated_prob", 0.0)))
+        stakes[worst_i] -= 100
+
+    result: list[dict[str, Any]] = []
+    for it, stake in zip(items, stakes):
+        copy_it = dict(it)
+        copy_it["stake_yen"] = stake
+        copy_it["ratio_pct"] = round((stake / budget_yen) * 100.0, 1)
+        copy_it["expected_payout_yen"] = round(stake * float(copy_it["odds"]))
+        result.append(copy_it)
+    return result
+
+
+def evaluate_portfolio_exact(
+    allocations: list[dict[str, Any]],
+    trifecta_dist: list[tuple[int, int, int, float]],
+    budget_yen: int,
+) -> dict[str, Any]:
+    """
+    1-2-3 着の厳密な順列空間上で、重複的中を二重カウントせずに
+    「的中確率（和集合）」「黒字確率（払戻>=予算）」「最低払戻倍率」「期待回収率（EV）」を計算する。
+    """
+    if not allocations or not trifecta_dist or budget_yen <= 0:
+        return {
+            "hit_prob": 0.0,
+            "profit_prob": 0.0,
+            "min_return_mult": 0.0,
+            "portfolio_ev": 0.0,
+        }
+
+    # 高速評価のため買い目をタプル化
+    parsed: list[tuple[str, tuple[int, ...], float]] = []
+    for a in allocations:
+        kind = str(a.get("kind", ""))
+        nums = tuple(int(x) for x in a.get("nums", []))
+        pay = float(a.get("stake_yen", 0)) * float(a.get("odds", 0.0))
+        parsed.append((kind, nums, pay))
+
+    hit_prob = 0.0
+    profit_prob = 0.0
+    expected_payout = 0.0
+    min_positive_pay = float("inf")
+
+    for h1, h2, h3, p in trifecta_dist:
+        total_pay = 0.0
+        top2 = (h1, h2)
+        top3 = (h1, h2, h3)
+        for kind, nums, pay in parsed:
+            if kind == "win" and h1 == nums[0]:
+                total_pay += pay
+            elif kind == "place" and nums[0] in top3:
+                total_pay += pay
+            elif kind == "wide" and nums[0] in top3 and nums[1] in top3:
+                total_pay += pay
+            elif kind == "umaren" and nums[0] in top2 and nums[1] in top2:
+                total_pay += pay
+            elif kind == "umatan" and h1 == nums[0] and h2 == nums[1]:
+                total_pay += pay
+            elif kind == "trio" and nums[0] in top3 and nums[1] in top3 and nums[2] in top3:
+                total_pay += pay
+            elif kind == "trifecta" and h1 == nums[0] and h2 == nums[1] and h3 == nums[2]:
+                total_pay += pay
+
+        if total_pay > 0.0:
+            hit_prob += p
+            if total_pay >= budget_yen:
+                profit_prob += p
+            if total_pay < min_positive_pay:
+                min_positive_pay = total_pay
+            expected_payout += p * total_pay
+
+    min_mult = round(min_positive_pay / budget_yen, 2) if min_positive_pay < float("inf") else 0.0
+    return {
+        "hit_prob": round(min(1.0, hit_prob), 5),
+        "profit_prob": round(min(1.0, profit_prob), 5),
+        "min_return_mult": min_mult,
+        "portfolio_ev": round(expected_payout / budget_yen, 3),
+    }
+
+
+def build_v3_all_strategies(
+    horse_metrics: list[dict[str, Any]],
+    runners: list[dict[str, Any]],
+    axis_info: dict[str, Any],
+    budget_yen: int,
+    trifecta_dist: list[tuple[int, int, int, float]],
+    mkt_trifecta_dist: list[tuple[int, int, int, float]],
+) -> list[dict[str, Any]]:
+    """
+    v3.0：全7券種（単勝・複勝・ワイド・馬連・馬単・3連複・3連単）＋堅実併用の計8パターンを
+    予算内で自動構成し、着順空間の厳密評価（的中確率・黒字確率・最低払戻倍率・EV）を返す。
+    """
+    if len(horse_metrics) < 3 or not trifecta_dist:
+        return []
+
+    fin_place, fin_wide, fin_umaren = summarize_outcome_probs(trifecta_dist)
+    mkt_place, mkt_wide, mkt_umaren = summarize_outcome_probs(mkt_trifecta_dist)
+    fin_win = {int(h["number"]): float(h["final_win_prob"]) for h in horse_metrics}
+    mkt_win = {int(h["number"]): float(h["market_win_prob"]) for h in horse_metrics}
+
+    runner_map = {int(r["number"]): r for r in runners}
+    horse_map = {int(h["number"]): h for h in horse_metrics}
+
+    def get_place_odds(num: int) -> float:
+        r = runner_map.get(num, {})
+        if isinstance(r.get("place_odds"), (int, float)) and r["place_odds"] > 1.0:
+            return round(float(r["place_odds"]), 1)
+        p_min = r.get("place_odds_min")
+        p_max = r.get("place_odds_max")
+        if isinstance(p_min, (int, float)) and isinstance(p_max, (int, float)) and p_min > 1.0:
+            return round((float(p_min) + float(p_max)) / 2.0, 1)
+        if isinstance(p_min, (int, float)) and p_min > 1.0:
+            return round(float(p_min), 1)
+        return round(max(1.1, 0.80 / max(mkt_place.get(num, 0.05), 0.02)), 1)
+
+    # 軸候補と「2・3着相手候補（partner_score 上位）」を準備
+    axis_nums = [int(h["number"]) for h in axis_info.get("axis_horses", [])] or [int(horse_metrics[0]["number"])]
+    top_axis = axis_nums[0]
+    partners_ranked = sorted(
+        horse_metrics,
+        key=lambda x: float(x.get("partner_score", x.get("final_win_prob", 0.0))),
+        reverse=True,
+    )
+    partner_nums = [int(h["number"]) for h in partners_ranked if int(h["number"]) != top_axis]
+    top_pool = [top_axis] + partner_nums[:5]
+
+    def make_strategy(key: str, label: str, note: str, raw_items: list[dict[str, Any]]) -> dict[str, Any] | None:
+        allocs = allocate_equal_return_stakes(raw_items, budget_yen)
+        if not allocs:
+            return None
+        stats = evaluate_portfolio_exact(allocs, trifecta_dist, budget_yen)
+        guide = build_formation_guide(allocs, horse_metrics, axis_info)
+        ev = stats["portfolio_ev"]
+        if ev >= 1.0:
+            ev_badge = "期待値プラス（おすすめ）"
+        elif ev >= 0.90:
+            ev_badge = "的中重視（期待値は100%未満）"
+        else:
+            ev_badge = "期待値低め（見送り検討）"
+        return {
+            "strategy_key": key,
+            "strategy_label": label,
+            "note": note,
+            "point_count": len(allocs),
+            "total_allocated_yen": sum(a["stake_yen"] for a in allocs),
+            "hit_prob": stats["hit_prob"],
+            "profit_prob": stats["profit_prob"],
+            "min_return_mult": stats["min_return_mult"],
+            "portfolio_ev": ev,
+            "ev_badge": ev_badge,
+            "formation_guide": guide,
+            "allocations": allocs,
+        }
+
+    strategies: list[dict[str, Any]] = []
+
+    # 1. 単勝（1〜2点：軸上位から最低払戻倍率が確保できる1〜2頭）
+    win_candidates = [horse_map[n] for n in (axis_nums[:2] if len(axis_nums) >= 2 else [top_axis, partner_nums[0]]) if n in horse_map and horse_map[n].get("win_odds")]
+    if win_candidates:
+        # 2点で買っても1.5倍以上なら2点、オッズが低ければ1点に絞る
+        best_win_set = [win_candidates[0]]
+        if len(win_candidates) >= 2 and calculate_synthetic_odds([float(win_candidates[0]["win_odds"]), float(win_candidates[1]["win_odds"])]) >= 1.6:
+            best_win_set = win_candidates[:2]
+        items = [
+            {
+                "kind": "win",
+                "nums": [int(h["number"])],
+                "ticket_type": "単勝",
+                "selection": f"{h['number']} {h['horse_name']}",
+                "tier_label": "本線" if idx == 0 else "押さえ",
+                "estimated_prob": round(fin_win[int(h["number"])], 5),
+                "odds": float(h["win_odds"]),
+                "estimated_ev": round(fin_win[int(h["number"])] * float(h["win_odds"]), 3),
+            }
+            for idx, h in enumerate(best_win_set)
+        ]
+        st = make_strategy("win", "単勝（1〜2点）", "1着を当てるシンプルな買い方です。払戻率が高くムダが少ないのが強みです。", items)
+        if st:
+            strategies.append(st)
+
+    # 2. 複勝（1点：軸候補の中で3着内率×オッズのバランスが最も良い1頭）
+    place_pool = [n for n in axis_nums[:3] if n in horse_map]
+    if place_pool:
+        best_p_num = max(place_pool, key=lambda n: fin_place.get(n, 0.0) * get_place_odds(n))
+        p_odds = get_place_odds(best_p_num)
+        p_prob = fin_place.get(best_p_num, 0.0)
+        items = [
+            {
+                "kind": "place",
+                "nums": [best_p_num],
+                "ticket_type": "複勝",
+                "selection": f"{best_p_num} {horse_map[best_p_num]['horse_name']}",
+                "tier_label": "本線",
+                "estimated_prob": round(p_prob, 5),
+                "odds": p_odds,
+                "estimated_ev": round(p_prob * p_odds, 3),
+            }
+        ]
+        st = make_strategy("place", "複勝（1点集中）", "3着以内に入れば当たりになるため、全券種の中で最も当てやすい買い方です。", items)
+        if st:
+            strategies.append(st)
+
+    # 3. ワイド（2〜3点：軸から相手選抜スコア上位2〜3頭へ流し）
+    wide_items: list[dict[str, Any]] = []
+    for p_num in partner_nums[:3]:
+        key_pair = (min(top_axis, p_num), max(top_axis, p_num))
+        p_est = fin_wide.get(key_pair, 0.0)
+        p_mkt = mkt_wide.get(key_pair, 0.02)
+        est_odds = round(max(1.4, 0.775 / max(p_mkt, 0.01)), 1)
+        wide_items.append(
+            {
+                "kind": "wide",
+                "nums": [key_pair[0], key_pair[1]],
+                "ticket_type": "ワイド（参考オッズ）",
+                "selection": f"{key_pair[0]}-{key_pair[1]}",
+                "tier_label": "本線",
+                "estimated_prob": round(p_est, 5),
+                "odds": est_odds,
+                "estimated_ev": round(p_est * est_odds, 3),
+            }
+        )
+    # 2点 vs 3点で最低払戻倍率 1.5倍以上を保ちつつ黒字確率が高い方を選ぶ
+    if wide_items:
+        cand_w = wide_items[:3] if calculate_synthetic_odds([x["odds"] for x in wide_items[:3]]) >= 1.5 else wide_items[:2]
+        st = make_strategy("wide", f"ワイド（軸流し {len(cand_w)}点）", "選んだ2頭が3着以内に入れば当たりです。2点同時に当たる上振れも狙えます。", cand_w)
+        if st:
+            strategies.append(st)
+
+    # 4. 馬連（3〜4点：3強以上なら3頭BOX＋1点、それ以外は軸から相手上位3〜4頭）
+    umaren_pairs: list[tuple[int, int]] = []
+    if len(axis_nums) >= 3:
+        a3 = axis_nums[:3]
+        umaren_pairs = [(min(a3[0], a3[1]), max(a3[0], a3[1])), (min(a3[0], a3[2]), max(a3[0], a3[2])), (min(a3[1], a3[2]), max(a3[1], a3[2]))]
+        extra = [n for n in partner_nums if n not in set(a3)][:1]
+        if extra:
+            umaren_pairs.append((min(top_axis, extra[0]), max(top_axis, extra[0])))
+    else:
+        umaren_pairs = [(min(top_axis, p_num), max(top_axis, p_num)) for p_num in partner_nums[:4]]
+
+    umaren_items = []
+    for k_pair in umaren_pairs:
+        p_est = fin_umaren.get(k_pair, 0.0)
+        p_mkt = mkt_umaren.get(k_pair, 0.01)
+        est_odds = round(max(1.8, 0.775 / max(p_mkt, 0.005)), 1)
+        umaren_items.append(
+            {
+                "kind": "umaren",
+                "nums": [k_pair[0], k_pair[1]],
+                "ticket_type": "馬連（参考オッズ）",
+                "selection": f"{k_pair[0]}-{k_pair[1]}",
+                "tier_label": "本線",
+                "estimated_prob": round(p_est, 5),
+                "odds": est_odds,
+                "estimated_ev": round(p_est * est_odds, 3),
+            }
+        )
+    if umaren_items:
+        st = make_strategy("umaren", f"馬連（{len(umaren_items)}点）", "1〜2着の組み合わせを当てる王道の買い方です。当てやすさと配当のバランスに優れます。", umaren_items)
+        if st:
+            strategies.append(st)
+
+    # 5. 馬単（1着軸流し 3〜4点）
+    umatan_items = []
+    for p_num in partner_nums[:4]:
+        p_est = estimate_pair_prob_benter(fin_win, top_axis, p_num) * (fin_win[top_axis] / max(fin_win[top_axis] + fin_win[p_num], 1e-9))
+        p_mkt = estimate_pair_prob_benter(mkt_win, top_axis, p_num, delta2=1.0) * (mkt_win[top_axis] / max(mkt_win[top_axis] + mkt_win[p_num], 1e-9))
+        est_odds = round(max(2.5, 0.75 / max(p_mkt, 0.003)), 1)
+        umatan_items.append(
+            {
+                "kind": "umatan",
+                "nums": [top_axis, p_num],
+                "ticket_type": "馬単（参考オッズ）",
+                "selection": f"{top_axis}→{p_num}",
+                "tier_label": "本線",
+                "estimated_prob": round(p_est, 5),
+                "odds": est_odds,
+                "estimated_ev": round(p_est * est_odds, 3),
+            }
+        )
+    if umatan_items:
+        st = make_strategy("umatan", f"馬単（1着軸流し {len(umatan_items)}点）", "1着の自信が高いときに、馬連より高い配当を狙える買い方です。", umatan_items)
+        if st:
+            strategies.append(st)
+
+    # 6. 3連複（軸から相手選抜スコア上位5頭への流し／最大6〜10点）
+    trio_items = []
+    p5 = partner_nums[:5]
+    for i in range(len(p5)):
+        for j in range(i + 1, len(p5)):
+            nums = tuple(sorted((top_axis, p5[i], p5[j])))
+            p_est = estimate_trio_prob_benter(fin_win, nums[0], nums[1], nums[2])
+            p_mkt = estimate_trio_prob_benter(mkt_win, nums[0], nums[1], nums[2], delta2=1.0, delta3=1.0)
+            est_odds = round(max(3.0, 0.75 / max(p_mkt, 0.001)), 1)
+            trio_items.append(
+                {
+                    "kind": "trio",
+                    "nums": list(nums),
+                    "ticket_type": "3連複（参考オッズ）",
+                    "selection": f"{nums[0]}-{nums[1]}-{nums[2]}",
+                    "tier_label": "本線" if i == 0 else "押さえ",
+                    "estimated_prob": round(p_est, 5),
+                    "odds": est_odds,
+                    "estimated_ev": round(p_est * est_odds, 3),
+                }
+            )
+    trio_items.sort(key=lambda x: x["estimated_prob"], reverse=True)
+    max_trio = min(len(trio_items), max(3, min(10, budget_yen // 300)))
+    if trio_items[:max_trio]:
+        st = make_strategy("trio", f"3連複（軸流し {max_trio}点）", "上位の実力馬を中心に組む、的中重視の3連複です。", trio_items[:max_trio])
+        if st:
+            strategies.append(st)
+
+    # 7. 3連単（1着軸→2着上位3頭→3着上位4頭から的中率上位6〜10点）
+    tri_items = []
+    for h2 in partner_nums[:3]:
+        for h3 in partner_nums[:4]:
+            if h2 == h3:
+                continue
+            p_est = estimate_trifecta_prob_benter(fin_win, top_axis, h2, h3)
+            p_mkt = estimate_trifecta_prob_benter(mkt_win, top_axis, h2, h3, delta2=1.0, delta3=1.0)
+            est_odds = round(max(6.0, 0.725 / max(p_mkt, 0.0005)), 1)
+            tri_items.append(
+                {
+                    "kind": "trifecta",
+                    "nums": [top_axis, h2, h3],
+                    "ticket_type": "3連単（参考オッズ）",
+                    "selection": f"{top_axis}→{h2}→{h3}",
+                    "tier_label": "本線" if h2 == partner_nums[0] else "押さえ",
+                    "estimated_prob": round(p_est, 5),
+                    "odds": est_odds,
+                    "estimated_ev": round(p_est * est_odds, 3),
+                }
+            )
+    tri_items.sort(key=lambda x: x["estimated_prob"], reverse=True)
+    max_tri = min(len(tri_items), max(4, min(10, budget_yen // 300)))
+    if tri_items[:max_tri]:
+        st = make_strategy("trifecta", f"3連単（1着軸 {max_tri}点）", "1着を固定し、実力上位の馬へ絞って高配当を狙う買い方です。", tri_items[:max_tri])
+        if st:
+            strategies.append(st)
+
+    # 8. 堅実併用（本命単勝1点＋馬連上位2点：単勝で手堅く押さえつつ馬連で上乗せ）
+    if horse_map.get(top_axis, {}).get("win_odds") and len(umaren_items) >= 2:
+        hyb_items = [
+            {
+                "kind": "win",
+                "nums": [top_axis],
+                "ticket_type": "単勝",
+                "selection": f"{top_axis} {horse_map[top_axis]['horse_name']}",
+                "tier_label": "本線",
+                "estimated_prob": round(fin_win[top_axis], 5),
+                "odds": float(horse_map[top_axis]["win_odds"]),
+                "estimated_ev": round(fin_win[top_axis] * float(horse_map[top_axis]["win_odds"]), 3),
+            }
+        ] + [dict(x, tier_label="上乗せ") for x in umaren_items[:2]]
+        st = make_strategy("hybrid", "堅実併用（単勝1点＋馬連2点）", "本命の単勝で手堅く押さえつつ、馬連も当たれば大きく増える買い方です。", hyb_items)
+        if st:
+            strategies.append(st)
+
+    strategies.sort(key=lambda x: (x["profit_prob"], x["hit_prob"], x["portfolio_ev"]), reverse=True)
+    return strategies
+
+
+def select_v3_recommendations(
+    all_strategies: list[dict[str, Any]],
+    budget_yen: int,
+) -> dict[str, Any]:
+    """
+    全8パターンの中から、2つの的中率最重視モードそれぞれのベスト推奨案を自動選出する。
+    - hit_rate_max：徹底・的中重視（最低払戻倍率 1.5倍以上・EV 0.90以上の中で黒字確率最大）
+    - hit_x_double：的中×2倍回収バランス（最低払戻倍率 2.0倍以上・EV 0.90以上の中で黒字確率最大）
+    """
+    def pick_best(mode_key: str, mode_label: str, min_mult: float) -> dict[str, Any]:
+        # 第1優先：最低払戻倍率クリア かつ EV >= 1.00
+        tier1 = [s for s in all_strategies if s["min_return_mult"] >= min_mult and s["portfolio_ev"] >= 1.0]
+        # 第2優先：最低払戻倍率クリア かつ EV >= 0.90（堅実的中プラン）
+        tier2 = [s for s in all_strategies if s["min_return_mult"] >= min_mult and s["portfolio_ev"] >= 0.90]
+        # 第3優先（フォールバック）：最低払戻倍率クリアかつ EV >= 0.80 の場合のみ注意付きで提示
+        pool = tier1 if tier1 else tier2
+        if not pool:
+            return {
+                "mode_key": mode_key,
+                "mode_label": mode_label,
+                "min_return_mult_rule": min_mult,
+                "decision": "SKIP",
+                "skip_reason": f"当たったときに {min_mult:.1f}倍以上返り、かつ期待回収率が 90% 以上になる買い方が見つからないため、今回は見送りをすすめます。",
+                "selected_strategy": None,
+                "reason_text": "",
+            }
+        best = max(pool, key=lambda s: (s["profit_prob"], s["hit_prob"], s["portfolio_ev"]))
+        ev_note = (
+            f"期待回収率も {best['portfolio_ev']*100:.1f}% と100%を上回っています。"
+            if best["portfolio_ev"] >= 1.0
+            else f"期待回収率は {best['portfolio_ev']*100:.1f}% と100%をわずかに下回りますが、条件を満たす中では最も当てやすい買い方です。"
+        )
+        reason_text = (
+            f"すべての買い方（{len(all_strategies)}種類）を比べた結果、今回は「{best['strategy_label']}」が一番おすすめです。"
+            f"当たれば予算の {best['min_return_mult']:.2f}倍以上が返ってくる見込みで、プラスになる確率は {best['profit_prob']*100:.1f}% と最も高くなっています。"
+            f"{ev_note}"
+        )
+        return {
+            "mode_key": mode_key,
+            "mode_label": mode_label,
+            "min_return_mult_rule": min_mult,
+            "decision": "BET",
+            "skip_reason": "",
+            "selected_strategy": best,
+            "reason_text": reason_text,
+        }
+
+    return {
+        "hit_rate_max": pick_best("hit_rate_max", "モード①：とにかく当てる（1.5倍以上）", 1.5),
+        "hit_x_double": pick_best("hit_x_double", "モード②：当てて2倍以上を狙う（2.0倍以上）", 2.0),
+    }
+
+
 def allocate_bets(
     bet_candidates: list[dict[str, Any]],
     budget_yen: int = DEFAULT_BUDGET_YEN,
@@ -1269,15 +1804,37 @@ def run_stage_b(
     place_market_probs = compute_place_market_probabilities(runners)
     final_probs = blend_probabilities_benter(llm_probs, market_probs, alpha=llm_weight)
 
-    # 3. 統合版（A+B合算）の各馬メトリクスと軸判定
+    # 3. 統合版（A+B合算）の各馬メトリクスと軸判定・相手選抜スコア（v3.0）
     horse_metrics = build_horse_metrics_list(runners, llm_probs, market_probs, final_probs, scenario_scores)
     if place_market_probs:
         for hm in horse_metrics:
             num = int(hm["number"])
             if num in place_market_probs:
                 hm["market_place_prob"] = round(place_market_probs[num], 5)
+
+    trifecta_dist = build_trifecta_distribution(final_probs)
+    mkt_trifecta_dist = build_trifecta_distribution(market_probs, delta2=1.0, delta3=1.0)
+    model_place_probs, _, _ = summarize_outcome_probs(trifecta_dist)
+    attach_partner_scores(horse_metrics, blind_eval, scenario_weights, model_place_probs)
+
     axis_strategy = detect_axis_strategy(horse_metrics)
     compact_strategy = build_compact_strategy(horse_metrics, axis_strategy, budget_yen=budget_yen)
+
+    # 3.5. v3.0：全8券種横断シミュレーション＆2モード自動選出
+    v3_all_strategies = build_v3_all_strategies(
+        horse_metrics=horse_metrics,
+        runners=runners,
+        axis_info=axis_strategy,
+        budget_yen=budget_yen,
+        trifecta_dist=trifecta_dist,
+        mkt_trifecta_dist=mkt_trifecta_dist,
+    )
+    v3_recommendations = select_v3_recommendations(v3_all_strategies, budget_yen=budget_yen)
+    v3_strategy = {
+        "budget_yen": budget_yen,
+        "recommendations": v3_recommendations,
+        "all_strategies": v3_all_strategies,
+    }
 
     # 4. 統合版の 3 コース（conservative / balanced / aggressive）を同時生成
     custom_by_profile = blind_eval.get("bet_candidates_by_profile", {})
@@ -1348,6 +1905,7 @@ def run_stage_b(
         },
         "axis_strategy": axis_strategy,
         "compact_strategy": compact_strategy,
+        "v3_strategy": v3_strategy,
         "horse_metrics": horse_metrics,
         "bet_plans": bet_plans_by_profile,
         "scenario_plans": scenario_plans,
