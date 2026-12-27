@@ -262,6 +262,22 @@ class TestKeibaPipeline(unittest.TestCase):
         plan_low = calc.allocate_bets_for_profile(many_cands, budget_yen=400, profile="balanced")
         self.assertTrue(plan_low["budget_recommendation"]["over_cap_warning"])
 
+        # 6,000円（3,100〜10,000円帯・上限12点）で15点候補を渡しても6,100円ループにならず、
+        # 次の予算帯（10,100円）が案内されることを確認
+        many_cands_15 = [
+            {
+                "ticket_type": "3連複（参考オッズ）",
+                "selection": f"1-2-{i}",
+                "tier": "main" if i <= 5 else "sub",
+                "estimated_prob": 0.05,
+                "odds": 30.0,
+                "estimated_ev": 1.50,
+            }
+            for i in range(3, 18)
+        ]
+        plan_mid = calc.allocate_bets_for_profile(many_cands_15, budget_yen=6000, profile="balanced")
+        self.assertEqual(plan_mid["budget_recommendation"]["recommended_budget_yen"], 10100)
+
     def test_formation_guide_generation(self) -> None:
         """3連単買い目から 1着（軸）・2着候補・3着候補 のフォーメーション早見表が生成されることを確認する。"""
         metrics = [

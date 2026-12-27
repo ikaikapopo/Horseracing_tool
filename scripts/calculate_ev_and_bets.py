@@ -713,6 +713,18 @@ def build_formation_guide(
     return guides
 
 
+def get_next_budget_tier_min(budget_yen: int) -> int | None:
+    """
+    上限点数が実際に増える「次の予算帯の最小金額」を返す。
+    すでに最上位の予算帯（10,100円以上）の場合は None を返す。
+    """
+    if budget_yen <= 3000:
+        return 3100
+    if budget_yen <= 10000:
+        return 10100
+    return None
+
+
 def compute_budget_recommendation(
     eligible: list[dict[str, Any]],
     selected: list[dict[str, Any]],
@@ -724,9 +736,13 @@ def compute_budget_recommendation(
     """
     指定予算内で「EV基準を満たす買い目の切り捨て」または「本線トリガミ」が発生したときに、
     本来のおすすめ予算（100円単位）と追加必要額・理由・増額非推奨警告を自動算出する。
+    点数超過による増額は、実際に上限点数が上がる次の予算帯（3,100円／10,100円）を基準とし、
+    同じ予算帯内での +100円 ループを防止する。
     """
     dropped_count = max(0, len(eligible) - len(selected))
-    needs_more = (dropped_count > 0) or has_main_torigami
+    next_tier_min = get_next_budget_tier_min(budget_yen)
+    can_expand_points = (dropped_count > 0) and (next_tier_min is not None)
+    needs_more = can_expand_points or has_main_torigami
 
     if not needs_more:
         return {
@@ -734,7 +750,7 @@ def compute_budget_recommendation(
             "current_budget_yen": budget_yen,
             "recommended_budget_yen": budget_yen,
             "additional_yen": 0,
-            "dropped_ev_count": 0,
+            "dropped_ev_count": dropped_count,
             "ideal_point_count": len(selected),
             "over_cap_warning": False,
             "reasons": [],
@@ -742,25 +758,30 @@ def compute_budget_recommendation(
         }
 
     reasons: list[str] = []
-    if dropped_count > 0:
+    if can_expand_points and next_tier_min is not None:
+        next_rule = get_budget_tier_rules(next_tier_min, profile)
+        next_max_points = min(len(eligible), int(next_rule["max_points"]))
         reasons.append(
             f"EV閾値（{rule['ev_threshold']:.2f}以上）を満たす買い目が {len(eligible)} 点ありますが、"
-            f"現在予算の上限（{len(selected)} 点）により {dropped_count} 点を切り捨てています。"
+            f"現在予算帯の上限（{len(selected)} 点）により {dropped_count} 点を切り捨てています。"
+            f"次の予算帯（{next_tier_min:,}円〜）へ上げると上限 {next_max_points} 点まで拡大できます。"
         )
+    else:
+        next_max_points = len(selected)
+
     if has_main_torigami:
         reasons.append("現在の予算では本線の買い目にトリガミ（払戻が投資額未満）が発生しています。")
 
-    # 現実的にカバーする理想点数（最大でも18点・かつ元上限の2倍まで）
-    ideal_cap = min(len(eligible), max(len(selected) + 4, min(18, int(rule["max_points"]) * 2)))
+    # 実際に次の予算帯で採用可能な理想点数で必要額を試算
     sorted_eligible = sorted(
         eligible,
         key=lambda x: (1 if x["tier"] == "main" else 0, float(x.get("estimated_ev") or 0.0), float(x["estimated_prob"])),
         reverse=True,
     )
-    ideal_items = sorted_eligible[:ideal_cap]
+    ideal_items = sorted_eligible[:next_max_points]
 
-    # 本線トリガミを回避しながら理想点数を組む最小予算を反復計算（最大6回）
-    est_budget = max(budget_yen + 100, len(ideal_items) * 200)
+    base_floor = next_tier_min if (can_expand_points and next_tier_min is not None) else (budget_yen + 100)
+    est_budget = max(base_floor, len(ideal_items) * 200)
     for _ in range(6):
         req_total = 0
         for item in ideal_items:
@@ -772,14 +793,13 @@ def compute_budget_recommendation(
                 req_total += 200
             else:
                 req_total += 100
-        # 100円単位に切り上げ
         next_budget = int(math.ceil(req_total / 100.0)) * 100
         if next_budget <= est_budget:
-            est_budget = max(budget_yen + 100, next_budget)
+            est_budget = max(base_floor, next_budget)
             break
         est_budget = next_budget
 
-    recommended_yen = max(budget_yen + 100, int(math.ceil(est_budget / 100.0)) * 100)
+    recommended_yen = max(base_floor, int(math.ceil(est_budget / 100.0)) * 100)
     additional_yen = recommended_yen - budget_yen
     cap_yen = int(budget_yen * MAX_RECOMMENDED_BUDGET_MULTIPLIER)
     over_cap_warning = recommended_yen > cap_yen
